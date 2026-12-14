@@ -9,8 +9,27 @@ Accessing and managing CrowdStrike Falcon hosts/devices
 ## API Scopes
 
 - `Hosts:read`
+- `Hosts:write`
 
 ## Tools
+
+### `falcon_search_hosts`
+
+**Required scopes:** `Hosts:read`
+
+Search hosts and their sensor state: filter by hostname, platform, IP, sensor version, containment (network-quarantine) status, assigned policies, or grouping tags.
+
+Use this to find devices and check their protection state - whether a host is
+contained, what sensor version it runs, which policies apply. For drive encryption,
+disk/memory/CPU, OS security settings, or internet exposure, use
+`falcon_search_managed_assets`. See `falcon://hosts/search/fql-guide` for filters;
+returns full host details.
+Responses include `pagination.total` (the total number of records matching the filter, or null when the API does not report a count) — use it to answer "how many" questions.
+
+**Example prompts:**
+
+- "Find all Windows hosts in my environment"
+- "Show me hosts last seen in the past 24 hours"
 
 ### `falcon_get_host_details`
 
@@ -26,22 +45,22 @@ falcon_search_hosts instead. Returns comprehensive host details.
 
 - "Get the full details for host device abc123"
 
-### `falcon_search_hosts`
+### `falcon_manage_host_grouping_tags`
 
-**Required scopes:** `Hosts:read`
+> [!CAUTION]
+> This tool performs destructive operations.
 
-Search for hosts in your CrowdStrike environment.
+**Required scopes:** `Hosts:write`
 
-Use this to find devices by hostname, platform, IP, sensor version, or other
-attributes. Consult falcon://hosts/search/fql-guide before constructing filter
-expressions. Returns full host details including device info, OS, and network
-context.
-Responses include `pagination.total` (the total number of records matching the filter, or null when the API does not report a count) — use it to answer "how many" questions.
+Add or remove Falcon Grouping Tags on one or more hosts.
 
-**Example prompts:**
-
-- "Find all Windows hosts in my environment"
-- "Show me hosts last seen in the past 24 hours"
+Set action to 'add' to attach tags, or 'remove' to detach them, on every device
+in `ids`. Grouping tags can drive dynamic host group assignment and therefore
+policy assignment, so changing them may change a host's security posture.
+Adding a tag a host already has, or removing one it lacks, is a no-op. Returns
+one record per device, each with `device_id`, `updated`, and `code`. Tag names
+are case-sensitive, so removing a tag requires the exact casing it was created
+with.
 
 ## Resources
 

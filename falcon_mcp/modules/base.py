@@ -154,17 +154,22 @@ class BaseModule(ABC):
         ids: list[str],
         id_key: str = "ids",
         use_params: bool = False,
+        parameters: dict[str, Any] | None = None,
         **additional_params: Any,
     ) -> list[dict[str, Any]] | dict[str, Any]:
         """Helper method for API operations that retrieve entities by IDs.
 
         Large ID lists are auto-chunked at _GET_BY_IDS_BATCH_SIZE (1000) and the
-        per-chunk responses are concatenated in input order. additional_params is
-        passed unchanged on every chunk.
+        per-chunk responses are concatenated in input order. additional_params and
+        parameters are passed unchanged on every chunk.
 
         Error handling: if any chunk returns an error dict, this method aborts
         immediately and returns that error — partial results from earlier chunks
         are discarded, since the caller can't tell which IDs were missed.
+
+        Whether a given option belongs in the body or the query string varies by
+        operation; check the endpoint definition and pass it accordingly. An
+        option sent in the wrong place is often ignored without an error.
 
         Args:
             operation: The API operation name
@@ -172,13 +177,18 @@ class BaseModule(ABC):
             id_key: The key name for IDs in the request (default: "ids")
             use_params: If True, send IDs as query parameters (GET).
                        If False, send as request body (POST). Default: False
-            **additional_params: Additional parameters to include in the request
+            parameters: Query-string parameters, for operations that declare an
+                option `in: query` even when the IDs travel in a POST body
+            **additional_params: Additional parameters to include alongside the
+                IDs, in the body or query string per `use_params`
 
         Returns:
             List of entity details or error dict
         """
         if not ids:
             return []
+
+        query_params = prepare_api_parameters(parameters) if parameters else {}
 
         aggregated: list[dict[str, Any]] = []
         for start in range(0, len(ids), _GET_BY_IDS_BATCH_SIZE):
@@ -187,8 +197,11 @@ class BaseModule(ABC):
             request_params.update(additional_params)
             prepared = prepare_api_parameters(request_params)
 
+            # Make the API request using either parameters (GET) or body (POST)
             if use_params:
-                response = self.client.command(operation, parameters=prepared)
+                response = self.client.command(operation, parameters={**prepared, **query_params})
+            elif query_params:
+                response = self.client.command(operation, body=prepared, parameters=query_params)
             else:
                 response = self.client.command(operation, body=prepared)
 
@@ -232,7 +245,7 @@ class BaseModule(ABC):
         Returns:
             The entities reordered to match ordered_ids.
         """
-        by_id = {str(entity.get(id_field, "")): entity for entity in entities}
+        by_id = {str(entity.get(id_field, "")): entity for entity in entities if isinstance(entity, dict)}
 
         result: list[dict[str, Any]] = []
         placed: set[str] = set()
@@ -245,7 +258,7 @@ class BaseModule(ABC):
         # Preserve entities not referenced by ordered_ids rather than dropping them
         result.extend(
             entity for entity in entities
-            if str(entity.get(id_field, "")) not in placed
+            if isinstance(entity, dict) and str(entity.get(id_field, "")) not in placed
         )
 
         return result
@@ -409,7 +422,7 @@ class BaseModule(ABC):
         operation: str,
         search_params: dict[str, Any],
         error_message: str = "Search operation failed",
-    ) -> tuple[list[dict[str, Any]] | dict[str, Any], dict[str, Any] | None]:
+    ) -> tuple[list[Any] | dict[str, Any], dict[str, Any] | None]:
         """Like _base_search_api_call but also returns the response's pagination metadata.
 
         Hydration (fetching full entity details by ID) discards `body.meta.pagination`

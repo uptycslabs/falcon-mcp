@@ -35,6 +35,8 @@ MUTATING_TOOL_ALLOWLIST: set[str] = {
     # firewall module
     "falcon_create_firewall_rule_group",
     "falcon_delete_firewall_rule_groups",
+    # hosts module
+    "falcon_manage_host_grouping_tags",
     # host_groups module
     "falcon_create_host_group",
     "falcon_update_host_group",
@@ -60,6 +62,8 @@ MUTATING_TOOL_ALLOWLIST: set[str] = {
     # cloud module (cspm suppression rules)
     "falcon_create_cspm_suppression_rule",
     "falcon_delete_cspm_suppression_rules",
+    # agentworks module
+    "falcon_invoke_agentworks_agent",
     # cases module
     "falcon_create_case",
     "falcon_update_case",
@@ -85,6 +89,11 @@ MUTATING_TOOL_ALLOWLIST: set[str] = {
     "falcon_set_policy_precedence",
     # detections module
     "falcon_update_detections",
+    # data_security module
+    "falcon_create_data_security_entity",
+    "falcon_update_data_security_entity",
+    # fusion module
+    "falcon_execute_workflow",
 }
 
 RESOURCE_URI_PATTERN = re.compile(r"^falcon://[a-z0-9-]+(/[a-z0-9-]+)+/[a-z]+-guide$")
@@ -483,7 +492,7 @@ class TestMCPComplianceDynamic(unittest.IsolatedAsyncioTestCase):
         tool_names = {t.name for t in tools}
         self.assertEqual(
             tool_names,
-            {"falcon_list_enabled_modules", "falcon_search_tools", "falcon_execute_tool"},
+            {"falcon_list_enabled_tools", "falcon_search_tools", "falcon_execute_tool"},
         )
 
     async def test_dynamic_meta_tool_annotations(self):
