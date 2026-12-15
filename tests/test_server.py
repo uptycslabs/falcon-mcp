@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from falcon_mcp import registry
 from falcon_mcp.modules.base import READ_ONLY_ANNOTATIONS
-from falcon_mcp.server import FalconMCPServer
+from falcon_mcp.server import BASE_INSTRUCTIONS, FalconMCPServer
 
 
 class TestFalconMCPServer(unittest.TestCase):
@@ -50,7 +50,7 @@ class TestFalconMCPServer(unittest.TestCase):
         # Verify server initialization
         mock_fastmcp.assert_called_once_with(
             name="Falcon MCP Server",
-            instructions="This server provides access to CrowdStrike Falcon capabilities.",
+            instructions=BASE_INSTRUCTIONS,
             debug=True,
             log_level="DEBUG",
             stateless_http=False,
@@ -82,6 +82,39 @@ class TestFalconMCPServer(unittest.TestCase):
         # Verify modules initialization
         self.assertEqual(len(server.modules), 1)
         self.assertIn("detections", server.modules)
+
+    @patch("falcon_mcp.server.FalconClient")
+    @patch("falcon_mcp.server.FastMCP")
+    def test_server_accepts_a_renamed_module_by_its_former_name(self, mock_fastmcp, mock_client):
+        """A programmatic caller still naming 'dataprotection' gets the data security module."""
+        mock_client.return_value.authenticate.return_value = True
+        mock_fastmcp.return_value = MagicMock()
+
+        server = FalconMCPServer(enabled_modules={"dataprotection"})
+
+        self.assertEqual(set(server.modules), {"datasecurity"})
+        self.assertEqual(server.enabled_modules, {"datasecurity"})
+
+    def test_parse_modules_list_resolves_a_former_module_name(self):
+        from falcon_mcp.server import parse_modules_list
+
+        self.assertEqual(parse_modules_list("hosts, dataprotection"), ["hosts", "datasecurity"])
+
+    def test_cli_modules_flag_accepts_a_former_module_name(self):
+        """The CLI path, not just the parser helper: --modules dataprotection."""
+        from falcon_mcp.server import parse_args
+
+        with patch.object(sys, "argv", ["falcon-mcp", "--modules", "dataprotection"]):
+            self.assertEqual(parse_args().modules, ["datasecurity"])
+
+    def test_modules_env_var_accepts_a_former_module_name(self):
+        from falcon_mcp.server import parse_args
+
+        with (
+            patch.object(sys, "argv", ["falcon-mcp"]),
+            patch.dict("os.environ", {"FALCON_MCP_MODULES": "dataprotection"}),
+        ):
+            self.assertEqual(parse_args().modules, ["datasecurity"])
 
     @patch("falcon_mcp.server.FalconClient")
     def test_authentication_failure(self, mock_client):
@@ -202,53 +235,6 @@ class TestFalconMCPServer(unittest.TestCase):
             self.assertIsInstance(module_name, str)
 
     @patch("falcon_mcp.server.FalconClient")
-    def test_list_modules(self, mock_client):
-        """Test listing all available modules."""
-        # Setup mock
-        mock_client_instance = MagicMock()
-        mock_client_instance.authenticate.return_value = True
-        mock_client.return_value = mock_client_instance
-
-        # Create server with limited modules
-        server = FalconMCPServer(enabled_modules={"detections", "cloud"})
-
-        # Call list_modules
-        result = server.list_modules()
-
-        # Should return ALL modules from registry regardless of what's enabled
-        expected_modules = registry.get_module_names()
-        self.assertEqual(set(result["modules"]), set(expected_modules))
-
-        # Verify return type is correct
-        self.assertIsInstance(result["modules"], list)
-
-        # Verify each module name is a string
-        for module_name in result["modules"]:
-            self.assertIsInstance(module_name, str)
-
-    @patch("falcon_mcp.server.FalconClient")
-    def test_list_modules_consistency(self, mock_client):
-        """Test that list_modules always returns the same result."""
-        # Setup mock
-        mock_client_instance = MagicMock()
-        mock_client_instance.authenticate.return_value = True
-        mock_client.return_value = mock_client_instance
-
-        # Create two servers with different enabled modules
-        server1 = FalconMCPServer(enabled_modules={"detections"})
-        server2 = FalconMCPServer(enabled_modules={"cloud", "intel"})
-
-        # Both should return the same available modules
-        result1 = server1.list_modules()
-        result2 = server2.list_modules()
-
-        self.assertEqual(set(result1["modules"]), set(result2["modules"]))
-
-        # And both should match the registry
-        expected_modules = registry.get_module_names()
-        self.assertEqual(set(result1["modules"]), set(expected_modules))
-
-    @patch("falcon_mcp.server.FalconClient")
     @patch("falcon_mcp.server.FastMCP")
     def test_server_with_stateless_http_enabled(self, mock_fastmcp, mock_client):
         """Test server initialization with stateless_http enabled."""
@@ -269,7 +255,7 @@ class TestFalconMCPServer(unittest.TestCase):
         # Verify FastMCP was initialized with stateless_http
         mock_fastmcp.assert_called_once_with(
             name="Falcon MCP Server",
-            instructions="This server provides access to CrowdStrike Falcon capabilities.",
+            instructions=BASE_INSTRUCTIONS,
             debug=False,
             log_level="INFO",
             stateless_http=True,
@@ -298,7 +284,7 @@ class TestFalconMCPServer(unittest.TestCase):
         # Verify FastMCP was initialized with stateless_http=False
         mock_fastmcp.assert_called_once_with(
             name="Falcon MCP Server",
-            instructions="This server provides access to CrowdStrike Falcon capabilities.",
+            instructions=BASE_INSTRUCTIONS,
             debug=False,
             log_level="INFO",
             stateless_http=False,
@@ -380,7 +366,7 @@ class TestFalconMCPServer(unittest.TestCase):
         # Verify FastMCP receives the non-localhost host
         mock_fastmcp.assert_called_once_with(
             name="Falcon MCP Server",
-            instructions="This server provides access to CrowdStrike Falcon capabilities.",
+            instructions=BASE_INSTRUCTIONS,
             debug=False,
             log_level="INFO",
             stateless_http=False,
@@ -434,7 +420,7 @@ class TestFalconMCPServer(unittest.TestCase):
         core_tool_names = [
             "falcon_check_connectivity",
             "falcon_list_enabled_modules",
-            "falcon_list_modules",
+            "falcon_list_enabled_tools",
         ]
         for call in mock_server_instance.add_tool.call_args_list:
             name = call.kwargs.get("name")

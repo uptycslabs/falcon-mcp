@@ -8,7 +8,7 @@ and serves as the entry point for the application.
 import argparse
 import os
 import sys
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import uvicorn
 from dotenv import load_dotenv
@@ -22,8 +22,13 @@ from falcon_mcp.common.auth import (
     normalize_content_type_middleware,
     strip_trailing_slash_middleware,
 )
+from falcon_mcp.common.fql import FQL_FILTER_HINT_SUFFIX
 from falcon_mcp.common.logging import configure_logging, get_logger
 from falcon_mcp.modules.base import READ_ONLY_ANNOTATIONS, offload_to_thread
+from falcon_mcp.tool_filter import Resolution, ToolPolicy, ToolRecord
+
+if TYPE_CHECKING:
+    from falcon_mcp.dynamic import DynamicMode
 
 logger = get_logger(__name__)
 
@@ -33,6 +38,19 @@ TransportType = Literal["stdio", "sse", "streamable-http"]
 # Hosts that keep the server reachable only from the local machine. Binding to
 # anything else exposes it on the network, where an unauthenticated endpoint is a risk.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+BASE_INSTRUCTIONS = (
+    "This server provides access to CrowdStrike Falcon capabilities.\n\n"
+    f"Composing filters: {FQL_FILTER_HINT_SUFFIX} When a tool's filter parameter names "
+    "a falcon:// guide resource, read it before composing a filter: it lists the fields "
+    "and operators that endpoint actually accepts, and an unsupported field returns an "
+    "empty result rather than an error, which is indistinguishable from a genuine "
+    "no-match.\n\n"
+    "Changing state: readOnlyHint=false marks a tool that changes tenant state, and "
+    "destructiveHint=true marks one that can remove, overwrite, or disable existing "
+    "state rather than only adding to it. Confirm the user's "
+    "intent before calling either."
+)
 
 
 class FalconMCPServer:
@@ -53,6 +71,9 @@ class FalconMCPServer:
         member_cid: str | None = None,
         proxy: str | None = None,
         dynamic: bool = False,
+        read_only: bool = False,
+        allowed_tools: set[str] | None = None,
+        excluded_tools: set[str] | None = None,
     ):
         """Initialize the Falcon MCP server.
 
@@ -69,6 +90,13 @@ class FalconMCPServer:
             port: Port to listen on for HTTP transports (default: 8000)
             member_cid: Child CID for Flight Control (MSSP) support (defaults to FALCON_MEMBER_CID env var)
             proxy: HTTP/HTTPS proxy URL for outbound Falcon API connections (defaults to FALCON_PROXY_URL env var)
+            dynamic: Enable dynamic mode (discovery meta-tools instead of the full surface)
+            read_only: Register only read-only tools, overriding allowed_tools
+            allowed_tools: Additive allow-list of prefixed tool names.
+            excluded_tools: Deny-list of prefixed tool names; wins over allowed_tools
+
+        Raises:
+            ValueError: If allowed_tools or excluded_tools name unknown tools
         """
         # Store configuration
         self.base_url = base_url
@@ -80,7 +108,38 @@ class FalconMCPServer:
         self.port = port
         self.dynamic = dynamic
 
-        self.enabled_modules = enabled_modules or set(registry.get_module_names())
+        allowed_tools = allowed_tools or set()
+        excluded_tools = excluded_tools or set()
+
+        tool_module_map = (
+            registry.get_tool_module_map() if (allowed_tools or excluded_tools) else {}
+        )
+        self._validate_filter_tool_names(allowed_tools, excluded_tools, tool_module_map)
+
+        # Resolve which modules to load. The allow-list is additive: it pulls in the
+        # modules owning the tools it names, gated so they contribute only those
+        # tools.
+        if enabled_modules:
+            self.enabled_modules = set(registry.resolve_module_names(enabled_modules))
+        elif allowed_tools:
+            # --tools alone supplies the whole surface, so start from no modules.
+            self.enabled_modules = set()
+        else:
+            self.enabled_modules = set(registry.get_module_names())
+
+        allow_list_modules = {
+            tool_module_map[name] for name in allowed_tools if name in tool_module_map
+        }
+        # Modules pulled in solely for the allow-list get loaded but not reported as
+        # enabled: they contribute only their named tools.
+        self.loaded_modules = self.enabled_modules | allow_list_modules
+
+        self.tool_policy = ToolPolicy(
+            read_only=read_only,
+            allowed=allowed_tools,
+            excluded=excluded_tools,
+            enabled_modules=self.enabled_modules,
+        )
 
         # Configure logging
         configure_logging(debug=self.debug)
@@ -106,7 +165,7 @@ class FalconMCPServer:
         # Initialize the MCP server
         self.server = FastMCP(
             name="Falcon MCP Server",
-            instructions="This server provides access to CrowdStrike Falcon capabilities.",
+            instructions=self._instructions(),
             debug=self.debug,
             log_level="DEBUG" if self.debug else "INFO",
             stateless_http=self.stateless_http,
@@ -119,8 +178,11 @@ class FalconMCPServer:
 
         # Initialize and register modules
         self.modules = {}
+        # Set before _register_tools so list_enabled_tools can tell the two catalog
+        # sources apart.
+        self._dynamic_mode: DynamicMode | None = None
         available_modules = registry.get_available_modules()
-        for module_name in self.enabled_modules:
+        for module_name in self.loaded_modules:
             if module_name in available_modules:
                 module_class = available_modules[module_name]
                 self.modules[module_name] = module_class(self.falcon_client)
@@ -134,7 +196,7 @@ class FalconMCPServer:
         resource_word = "resource" if resource_count == 1 else "resources"
 
         # Count modules and tools with proper grammar
-        module_count = len(self.modules)
+        module_count = len(self.enabled_modules & set(self.modules))
         module_word = "module" if module_count == 1 else "modules"
 
         logger.info(
@@ -149,32 +211,110 @@ class FalconMCPServer:
             " (dynamic mode)" if self.dynamic else "",
         )
 
+        if self.tool_policy.active:
+            # Counts only what the operator asked to remove. Run with --debug to
+            # see the names.
+            withheld = len(self._resolution.withheld_by_rule)
+            logger.info(
+                "Tool policy active (%s) — %d %s withheld",
+                self.tool_policy.describe(),
+                withheld,
+                "tool" if withheld == 1 else "tools",
+            )
+
+    def _instructions(self) -> str:
+        """Describe the server, and in dynamic mode the loop for reaching a tool.
+
+        Both modes inherit BASE_INSTRUCTIONS, which carries the cross-cutting guidance
+        no single tool description owns.
+        """
+        if not self.dynamic:
+            return BASE_INSTRUCTIONS
+        return (
+            f"{BASE_INSTRUCTIONS}\n\nThis server is running in dynamic mode: the "
+            "Falcon tools are not individually registered, and are reached through "
+            "three tools instead — falcon_search_tools and falcon_execute_tool for "
+            "discovery, plus the always-on falcon_list_enabled_tools inventory.\n\n"
+            "1. falcon_search_tools with a keyword query, or a module name, lists "
+            "candidate tools ordered by likely relevance. These entries carry each "
+            "tool's name, description, and read_only / destructive flags, but no "
+            "parameters. The order is a keyword match, not a judgement of intent, so "
+            "read the descriptions and flags and pick the tool that fits.\n"
+            "2. falcon_search_tools again with tool_names=[chosen name] returns the "
+            "full parameter schema for those tools, including filter syntax hints. "
+            "Name more than one to compare candidates.\n"
+            "3. falcon_execute_tool runs the tool with those parameters.\n\n"
+            "falcon_list_enabled_tools gives the full inventory of Falcon tools "
+            "available here, grouped by the module each belongs to. A capability "
+            "absent from that list is not available on this server, whether because "
+            "its module is off or a filter withholds it — report that rather than "
+            "searching repeatedly."
+        )
+
+    def _validate_filter_tool_names(
+        self,
+        allowed: set[str],
+        excluded: set[str],
+        tool_module_map: dict[str, str],
+    ) -> None:
+        """Reject allow/deny-list entries that name no known tool.
+
+        Runs before authentication so a typo costs no Falcon round-trip. Matters most
+        for the deny-list, where an ignored name would leave a tool exposed.
+
+        Args:
+            allowed: Allow-list names supplied by the operator.
+            excluded: Deny-list names supplied by the operator.
+            tool_module_map: Every known tool name mapped to its module.
+
+        Raises:
+            ValueError: If any named tool is unrecognized.
+        """
+        named = allowed | excluded
+        if not named:
+            return
+
+        unknown = sorted(named - set(tool_module_map))
+        if unknown:
+            raise ValueError(
+                f"Unrecognized tool names: {', '.join(unknown)}. "
+                "Names must be the falcon_-prefixed names clients see "
+                "(e.g. falcon_search_hosts)."
+            )
+
     def _register_tools(self) -> int:
-        """Register tools from all modules.
+        """Register tools from all modules, then subtract the ones policy withholds.
+
+        Registration runs first so the policy resolves against the tools the server
+        actually holds — module ownership and annotations are then facts, not
+        something to predict ahead of time.
 
         Returns:
-            int: Number of tools registered
+            int: Number of tools left registered
         """
-        # falcon_list_enabled_modules is always registered — dynamic mode's no-results
-        # hint references it by name, and it's useful in both modes.
+        # falcon_list_enabled_tools is always registered: it is the cheap way to see
+        # every tool available, and dynamic mode's zero-hit hint points here.
+        # Meta-tools are exempt from the policy — withholding them leaves the server
+        # undiscoverable.
         self.server.add_tool(
-            offload_to_thread(self.list_enabled_modules),
-            name="falcon_list_enabled_modules",
+            offload_to_thread(self.list_enabled_tools),
+            name="falcon_list_enabled_tools",
             annotations=READ_ONLY_ANNOTATIONS,
             structured_output=False,
         )
 
         if self.dynamic:
             # Dynamic mode: expose only the discovery/execution meta-tools plus
-            # falcon_list_enabled_modules above (3 tools total) so the context window
-            # stays minimal.
+            # falcon_list_enabled_tools above (3 tools total) so the context window
+            # stays minimal. The catalog applies the policy while building, so a
+            # withheld tool is absent from search and 404s in the executor.
             from falcon_mcp.dynamic import DynamicMode
 
-            dynamic_mode = DynamicMode(self.modules, self.server)
-            dynamic_mode.register()
-            tool_count = 3  # falcon_list_enabled_modules + falcon_search_tools + falcon_execute_tool
+            self._dynamic_mode = DynamicMode(self.modules, self.server, self.tool_policy)
+            self._dynamic_mode.register()
+            self._resolution = self._dynamic_mode.catalog.resolution
         else:
-            # Normal mode: register all three core tools and then each module's tools.
+            # Normal mode: register the other two core tools and then each module's tools.
             self.server.add_tool(
                 offload_to_thread(self.falcon_check_connectivity),
                 name="falcon_check_connectivity",
@@ -183,8 +323,8 @@ class FalconMCPServer:
             )
 
             self.server.add_tool(
-                offload_to_thread(self.list_modules),
-                name="falcon_list_modules",
+                offload_to_thread(self.list_enabled_modules),
+                name="falcon_list_enabled_modules",
                 annotations=READ_ONLY_ANNOTATIONS,
                 structured_output=False,
             )
@@ -192,9 +332,40 @@ class FalconMCPServer:
             for module in self.modules.values():
                 module.register_tools(self.server)
 
-            tool_count = 3 + sum(len(getattr(m, "tools", [])) for m in self.modules.values())
+            self._resolution = self._apply_policy()
 
-        return tool_count
+        # Count what the tool manager holds; arithmetic would overcount when the
+        # policy withholds a tool.
+        return len(self.server._tool_manager._tools)
+
+    def _apply_policy(self) -> Resolution:
+        """Remove the tools the policy withholds from the already-registered surface.
+
+        Returns:
+            The policy's keep/removed partition of this server's module tools.
+        """
+        registered = self.server._tool_manager._tools
+        catalog = {
+            name: ToolRecord(module=module_name, annotations=tool.annotations)
+            for module_name, module in self.modules.items()
+            for name in module.tools
+            if (tool := registered.get(name)) is not None
+        }
+        resolution = self.tool_policy.resolve(catalog)
+
+        for name in resolution.removed:
+            # remove_tool raises on an unknown name, and ToolManager.add_tool skips
+            # duplicates silently, so a repeated registration pass reaches here with
+            # the tool already gone.
+            if name in registered:
+                self.server.remove_tool(name)
+                logger.debug("Withheld tool: %s", name)
+
+        # Keep module.tools mirroring what is registered.
+        for module in self.modules.values():
+            module.tools = [name for name in module.tools if name not in resolution.removed]
+
+        return resolution
 
     def _register_resources(self) -> int:
         """Register resources from all modules.
@@ -202,13 +373,14 @@ class FalconMCPServer:
         Returns:
             int: Number of resources registered
         """
-        # Register resources from modules
+        # Deliberately not gated by the tool policy: tool descriptions name their
+        # guide by URI, so dropping one strands a live tool. See
+        # TestGuideReferencesResolve.
         for module in self.modules.values():
-            # Check if the module has a register_resources method
             if hasattr(module, "register_resources") and callable(module.register_resources):
                 module.register_resources(self.server)
 
-        return sum(len(getattr(m, "resources", [])) for m in self.modules.values())
+        return len(self.server._resource_manager._resources)
 
     def falcon_check_connectivity(self) -> dict[str, bool]:
         """Check connectivity to the Falcon API."""
@@ -231,11 +403,48 @@ class FalconMCPServer:
         These modules are determined by the --modules flag when starting the server.
         If no modules are specified, all available modules are enabled.
         """
-        return {"modules": list(self.modules.keys())}
+        return {"modules": sorted(self.enabled_modules & set(self.modules))}
 
-    def list_modules(self) -> dict[str, list[str]]:
-        """Lists all available modules in the falcon-mcp server."""
-        return {"modules": registry.get_module_names()}
+    def list_enabled_tools(self) -> dict[str, Any]:
+        """Lists the Falcon tools available on this server.
+
+        Call this to see the full inventory before hunting for a capability: a name
+        absent from this list is not available here, whether because its module is not
+        enabled or because a tool filter withholds it. Returns the sorted tool names,
+        their count, and a by_module mapping grouping each tool under the module it
+        belongs to — the names listed under a module are the only ones available from
+        it, and are the exact spellings falcon_search_tools accepts as module=.
+        filters_active names the filter rules whenever any are configured. Excludes
+        this server's own meta-tools, which are always present in tools/list.
+        """
+        if self._dynamic_mode is not None:
+            # Building the catalog clears module.tools, so it is the only record of
+            # what falcon_execute_tool accepts.
+            entries = self._dynamic_mode.catalog.entries
+            names = set(entries)
+            by_module: dict[str, list[str]] = {}
+            for name, entry in entries.items():
+                by_module.setdefault(entry.module, []).append(name)
+        else:
+            # _apply_policy() prunes module.tools to what stayed registered.
+            by_module = {
+                module_name: sorted(module.tools)
+                for module_name, module in self.modules.items()
+                if module.tools
+            }
+            names = {name for tools in by_module.values() for name in tools}
+        result: dict[str, Any] = {
+            "tools": sorted(names),
+            "total": len(names),
+            # Same catalog the search dispatches from, so the published vocabulary
+            # cannot drift from what module= accepts.
+            "by_module": {mod: sorted(by_module[mod]) for mod in sorted(by_module)},
+        }
+        # Only present when a filter narrowed the list, so an unfiltered server's
+        # response is unchanged and the key's presence is itself the signal.
+        if self.tool_policy.active:
+            result["filters_active"] = self.tool_policy.describe()
+        return result
 
     def _run_http_transport(self, app: ASGIApp) -> None:
         """Apply middleware and start uvicorn for an HTTP transport.
@@ -288,7 +497,7 @@ def parse_modules_list(modules_string: str) -> list[str]:
         modules_string: Comma-separated string of module names
 
     Returns:
-        List of validated module names (returns all available modules if empty string)
+        List of validated module names, empty if the string is empty
 
     Raises:
         argparse.ArgumentTypeError: If any module names are invalid
@@ -296,12 +505,10 @@ def parse_modules_list(modules_string: str) -> list[str]:
     # Get available modules
     available_modules = registry.get_module_names()
 
-    # If empty string, return all available modules (default behavior)
-    if not modules_string:
-        return available_modules
-
-    # Split by comma and clean up whitespace
-    modules = [m.strip() for m in modules_string.split(",") if m.strip()]
+    # Split by comma, clean up whitespace, and replace renamed modules' former names
+    modules = registry.resolve_module_names(
+        m.strip() for m in modules_string.split(",") if m.strip()
+    )
 
     # Validate against available modules
     invalid_modules = [m for m in modules if m not in available_modules]
@@ -312,6 +519,21 @@ def parse_modules_list(modules_string: str) -> list[str]:
         )
 
     return modules
+
+
+def parse_tools_list(tools_string: str) -> list[str]:
+    """Parse a comma-separated tool-name list.
+
+    Names are not validated here: the set of valid tool names is only known after
+    module registration, so FalconMCPServer rejects unknown names at startup.
+
+    Args:
+        tools_string: Comma-separated string of prefixed tool names
+
+    Returns:
+        List of tool names, empty if the string is empty
+    """
+    return [t.strip() for t in tools_string.split(",") if t.strip()]
 
 
 def parse_args() -> argparse.Namespace:
@@ -420,8 +642,38 @@ def parse_args() -> argparse.Namespace:
         "--dynamic",
         action="store_true",
         default=os.environ.get("FALCON_MCP_DYNAMIC", "").lower() == "true",
-        help="Enable dynamic mode: exposes 3 tools (list-modules + search + execute) instead of "
-        "all module tools (env: FALCON_MCP_DYNAMIC)",
+        help="Enable dynamic mode: exposes 3 tools (list-enabled-tools + search + execute) "
+        "instead of all module tools (env: FALCON_MCP_DYNAMIC)",
+    )
+
+    # Blast-radius controls. These compose with --modules and with each other;
+    # --read-only and --exclude-tools both override --tools.
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=os.environ.get("FALCON_MCP_READ_ONLY", "").lower() == "true",
+        help="Register only read-only tools, disabling every tool that mutates tenant state. "
+        "Takes precedence over --tools (env: FALCON_MCP_READ_ONLY)",
+    )
+
+    parser.add_argument(
+        "--tools",
+        type=parse_tools_list,
+        default=parse_tools_list(os.environ.get("FALCON_MCP_TOOLS", "")),
+        metavar="TOOL1,TOOL2,...",
+        help="Comma-separated allow-list of tool names to register (e.g. "
+        "falcon_search_hosts,falcon_search_detections). Additive: added to the tools from "
+        "--modules, and may name tools from modules that are not enabled. Set alone, only "
+        "these tools load. Unknown names abort startup (env: FALCON_MCP_TOOLS)",
+    )
+
+    parser.add_argument(
+        "--exclude-tools",
+        type=parse_tools_list,
+        default=parse_tools_list(os.environ.get("FALCON_MCP_EXCLUDE_TOOLS", "")),
+        metavar="TOOL1,TOOL2,...",
+        help="Comma-separated deny-list of tool names to withhold. Overrides --tools. "
+        "Unknown names abort startup (env: FALCON_MCP_EXCLUDE_TOOLS)",
     )
 
     return parser.parse_args()
@@ -449,6 +701,9 @@ def main() -> None:
             member_cid=args.member_cid,
             proxy=args.proxy,
             dynamic=args.dynamic,
+            read_only=args.read_only,
+            allowed_tools=set(args.tools),
+            excluded_tools=set(args.exclude_tools),
         )
         logger.info("Starting server with %s transport", args.transport)
         server.run(args.transport)

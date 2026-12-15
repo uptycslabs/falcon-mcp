@@ -154,6 +154,68 @@ class TestBaseModule(TestModules):
         expected_result = [{"composite_id": "alert1", "status": "new", "hidden": False}]
         self.assertEqual(result, expected_result)
 
+    def test_base_get_by_ids_with_query_parameters(self):
+        """Test _base_get_by_ids sends `parameters` as query params, separate from the body."""
+        mock_response = {
+            "status_code": 200,
+            "body": {"resources": [{"composite_id": "alert1", "status": "new"}]},
+        }
+        self.mock_client.command.return_value = mock_response
+
+        result = self.module._base_get_by_ids(
+            "PostEntitiesAlertsV2",
+            ["alert1"],
+            id_key="composite_ids",
+            parameters={"include_hidden": False},
+        )
+
+        # The query param must not be folded into the POST body — some endpoints
+        # declare it `in: query` and silently ignore a body copy.
+        self.mock_client.command.assert_called_once_with(
+            "PostEntitiesAlertsV2",
+            body={"composite_ids": ["alert1"]},
+            parameters={"include_hidden": False},
+        )
+        self.assertEqual(result, [{"composite_id": "alert1", "status": "new"}])
+
+    def test_base_get_by_ids_omits_empty_parameters(self):
+        """Test that no `parameters` argument leaves existing callers' calls unchanged."""
+        self.mock_client.command.return_value = {
+            "status_code": 200,
+            "body": {"resources": [{"id": "test1"}]},
+        }
+
+        for parameters in (None, {}):
+            with self.subTest(parameters=parameters):
+                self.mock_client.command.reset_mock()
+
+                self.module._base_get_by_ids(
+                    "TestOperation", ["test1"], parameters=parameters
+                )
+
+                self.mock_client.command.assert_called_once_with(
+                    "TestOperation", body={"ids": ["test1"]}
+                )
+
+    def test_base_get_by_ids_query_parameters_with_use_params(self):
+        """Test that `parameters` merges into the query string when use_params=True."""
+        self.mock_client.command.return_value = {
+            "status_code": 200,
+            "body": {"resources": [{"id": "test1"}]},
+        }
+
+        self.module._base_get_by_ids(
+            "TestGetOperation",
+            ["test1"],
+            use_params=True,
+            parameters={"include_hidden": False},
+        )
+
+        self.mock_client.command.assert_called_once_with(
+            "TestGetOperation",
+            parameters={"ids": ["test1"], "include_hidden": False},
+        )
+
     def test_base_get_by_ids_error_handling(self):
         """Test _base_get_by_ids error handling."""
         # Setup mock error response
@@ -1349,6 +1411,39 @@ class TestBaseAggregate(TestModules):
         self.mock_client.command.assert_called_once_with(
             "PostAggregatesAlertsV2", body=[{"type": "terms", "field": "status"}]
         )
+
+    def test_parameters_are_sent_alongside_the_body(self):
+        """A few aggregate endpoints take query params as well as the body."""
+        self.mock_client.command.return_value = {
+            "status_code": 200,
+            "body": {"resources": [{"name": "t", "buckets": []}]},
+        }
+
+        self.module._base_aggregate(
+            "PostAggregatesFileDetailsV1",
+            agg_type="terms",
+            field="name",
+            parameters={"ids": ["case-a"]},
+        )
+
+        self.mock_client.command.assert_called_once_with(
+            "PostAggregatesFileDetailsV1",
+            body=[{"type": "terms", "field": "name"}],
+            parameters={"ids": ["case-a"]},
+        )
+
+    def test_parameters_omitted_when_not_given(self):
+        """Endpoints without query params get a body-only call."""
+        self.mock_client.command.return_value = {
+            "status_code": 200,
+            "body": {"resources": [{"name": "t", "buckets": []}]},
+        }
+
+        self.module._base_aggregate(
+            "PostAggregatesAlertsV2", agg_type="terms", field="status"
+        )
+
+        self.assertNotIn("parameters", self.mock_client.command.call_args[1])
 
     def test_multi_spec_passes_through_in_one_list(self):
         """N specs go out in a single list body; N results come back."""

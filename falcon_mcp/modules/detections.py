@@ -89,6 +89,11 @@ def _composite_id_error_response(malformed: list[tuple[str, str]]) -> dict[str, 
     }
 
 
+# PatchEntitiesAlertsV3 rejects requests carrying more than this many composite
+# IDs with HTTP 413 ("request too large").
+MAX_UPDATE_COMPOSITE_IDS = 1000
+
+
 class DetectionsModule(BaseModule):
     """Module for accessing and analyzing CrowdStrike Falcon detections."""
 
@@ -113,7 +118,7 @@ class DetectionsModule(BaseModule):
         self._add_tool(
             server=server,
             method=self.aggregate_detections,
-            name="aggregate_alerts",
+            name="aggregate_detections",
         )
 
         self._add_tool(
@@ -122,7 +127,7 @@ class DetectionsModule(BaseModule):
             name="update_detections",
             annotations=ToolAnnotations(
                 readOnlyHint=False,
-                destructiveHint=False,
+                destructiveHint=True,
                 idempotentHint=False,
                 openWorldHint=True,
             ),
@@ -192,8 +197,10 @@ class DetectionsModule(BaseModule):
                 confidence: Confidence level of the detection (1-100)
                 agent_id: Agent ID associated with the detection
 
-                Sort either asc (ascending) or desc (descending).
-                Both formats are supported: 'severity.desc' or 'severity|desc'
+                Sort either asc (ascending) or desc (descending). Use the dot
+                separator ('severity.desc'), which is supported on every Falcon
+                sort endpoint. The pipe form ('severity|desc') is accepted here
+                but rejected by some endpoints, so prefer the dot form.
 
                 When searching for high severity detections, use 'severity.desc' to get the
                 highest severity detections first.
@@ -203,7 +210,13 @@ class DetectionsModule(BaseModule):
             """).strip(),
             examples=["severity.desc", "timestamp.desc"],
         ),
-        include_hidden: bool = Field(default=True),
+        include_hidden: bool = Field(
+            default=True,
+            description=(
+                "Whether to include hidden detections (default: True). Set False to "
+                "match the detection totals shown in the Falcon console."
+            ),
+        ),
     ) -> list[dict[str, Any]] | dict[str, Any]:
         """Find detections (also called alerts) by criteria and return their complete details.
 
@@ -223,6 +236,7 @@ class DetectionsModule(BaseModule):
                 "offset": offset,
                 "q": q,
                 "sort": sort,
+                "include_hidden": include_hidden,
             },
             error_message="Failed to search detections",
         )
@@ -242,7 +256,7 @@ class DetectionsModule(BaseModule):
             operation="PostEntitiesAlertsV2",
             ids=detection_ids,
             id_key="composite_ids",
-            include_hidden=include_hidden,
+            parameters={"include_hidden": include_hidden},
         )
 
         if self._is_error(details):
@@ -270,7 +284,8 @@ class DetectionsModule(BaseModule):
 
         Use when you have specific composite detection ID(s). For discovering detections
         by criteria (severity, status, hostname, etc.), use falcon_search_detections
-        instead. Returns full detection records.
+        instead. Returns full detection records; IDs hidden from the Falcon UI are
+        omitted when include_hidden is False.
         """
         logger.debug("Getting detection details for ID(s): %s", ids)
 
@@ -281,7 +296,7 @@ class DetectionsModule(BaseModule):
             operation="PostEntitiesAlertsV2",
             ids=ids,
             id_key="composite_ids",
-            include_hidden=include_hidden,
+            parameters={"include_hidden": include_hidden},
         )
 
     def aggregate_detections(
@@ -519,9 +534,12 @@ class DetectionsModule(BaseModule):
         email address, or full name, unassign, append a comment, hide/show detections in the UI,
         or add/remove tags. Resolution is tag-based: applying the conventional tags true_positive,
         false_positive, or ignored is what populates the console's Resolution view. At least one
-        update parameter must be provided. Returns `[]` (empty list) on success, or
+        update parameter must be provided. Requests covering more than 1000 detection IDs are
+        chunked automatically so none are silently dropped. Returns `[]` (empty list) on success, or
         `{"result": [], "hint": "..."}` when closing without adding a resolution tag in this call;
-        returns an error dict on failure.
+        returns an error dict on failure. If a later chunk fails after earlier chunks already
+        applied, the error dict carries a `partial_success` block listing the already-updated ids so
+        the caller can retry only the remainder rather than re-applying non-idempotent actions.
         """
         # Validate mutually exclusive assignment parameters
         assignment_params = [assign_to_uuid, assign_to_user_id, assign_to_name]
@@ -587,17 +605,36 @@ class DetectionsModule(BaseModule):
         if not action_parameters:
             return {"error": "At least one update parameter must be provided."}
 
-        body = {
-            "composite_ids": ids,
-            "action_parameters": action_parameters,
-        }
+        body_base = {"action_parameters": action_parameters}
 
-        result = self._base_query_api_call(
-            operation="PatchEntitiesAlertsV3",
-            body_params=body,
-            error_message="Failed to update detections",
-            default_result=[],
-        )
+        # PatchEntitiesAlertsV3 rejects more than MAX_UPDATE_COMPOSITE_IDS ids per
+        # request with HTTP 413, so chunk larger requests and fail loudly if any
+        # batch errors rather than reporting success on a truncated update.
+        result: list[dict[str, Any]] | dict[str, Any] = []
+        for i in range(0, len(ids), MAX_UPDATE_COMPOSITE_IDS):
+            batch = ids[i : i + MAX_UPDATE_COMPOSITE_IDS]
+            batch_result = self._base_query_api_call(
+                operation="PatchEntitiesAlertsV3",
+                body_params={**body_base, "composite_ids": batch},
+                error_message="Failed to update detections",
+                default_result=[],
+            )
+
+            if self._is_error(batch_result):
+                # The API applies each batch independently and cannot roll back, so
+                # ids before this batch are already updated. Report how many so the
+                # caller can retry only the remainder instead of re-applying
+                # non-idempotent actions (e.g. append_comment) to earlier ids.
+                if i > 0:
+                    batch_result["partial_success"] = {
+                        "updated_ids": ids[:i],
+                        "updated_count": i,
+                        "failed_and_remaining_ids": ids[i:],
+                    }
+                return batch_result
+
+            if isinstance(batch_result, list):
+                result.extend(batch_result)
 
         # Soft hint: closing without adding a resolution tag in this call may leave the
         # detection out of the console's Resolution view. Non-fatal — only wraps the success

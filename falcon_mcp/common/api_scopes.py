@@ -19,6 +19,7 @@ API_SCOPE_REQUIREMENTS = {
     # Hosts operations
     "QueryDevicesByFilter": ["Hosts:read"],
     "PostDeviceDetailsV2": ["Hosts:read"],
+    "UpdateDeviceTags": ["Hosts:write"],
     # Host Groups operations
     "queryCombinedHostGroups": ["Host Groups:read"],
     "queryCombinedGroupMembers": ["Host Groups:read"],
@@ -68,6 +69,9 @@ API_SCOPE_REQUIREMENTS = {
     "GetSuppressionRules": ["Cloud Security Policies:read"],
     "CreateSuppressionRule": ["Cloud Security Policies:write"],
     "DeleteSuppressionRules": ["Cloud Security Policies:write"],
+    # PFM insight rules (native CloudPolicies ops — used for insight definitions)
+    "QueryRule": ["Cloud Security Policies:read"],
+    "GetRule": ["Cloud Security Policies:read"],
     # Identity Protection operations
     "api_preempt_proxy_post_graphql": [
         "Identity Protection Entities:read",
@@ -92,6 +96,16 @@ API_SCOPE_REQUIREMENTS = {
     "StartSearchV1": ["NGSIEM:write"],
     "GetSearchStatusV1": ["NGSIEM:read"],
     "StopSearchV1": ["NGSIEM:write"],
+    # AgentWorks (agentic-studio, override endpoints)
+    "QueryAgentsV2": ["Charlotte AI Agent Definition:read"],
+    "GetAgentsV2": ["Charlotte AI Agent Definition:read"],
+    "QueryAgentVersionsV1": ["Charlotte AI Agent Definition:read"],
+    "GetAgentVersionsV1": ["Charlotte AI Agent Definition:read"],
+    "QueriesSpansV1": ["Charlotte AI Agent Definition:read"],
+    "EntitiesSpansV1": ["Charlotte AI Agent Definition:read"],
+    "GetAgentInvocationV3": ["Charlotte AI Agent Definition:read"],
+    "InvokePublishedAgentExternalV1": ["Charlotte AI Agent Definition:write"],
+    "InvokeAgentVersionExternalV1": ["Charlotte AI Agent Definition:write"],
     # Real Time Response operations
     "RTR_ListAllSessions": ["Real time response:read"],
     "RTR_ListSessions": ["Real time response:read"],
@@ -151,18 +165,56 @@ API_SCOPE_REQUIREMENTS = {
     # Case Templates operations
     "queries_templates_get_v1": ["Case Templates:read"],
     "entities_templates_get_v1": ["Case Templates:read"],
+    # Case Management aggregate operations
+    "aggregates_slas_post_v1": ["Case Templates:read"],
+    "aggregates_templates_post_v1": ["Case Templates:read"],
+    "aggregates_access_tags_post_v1": ["Case Templates:read"],
+    "aggregates_notification_groups_post_v2": ["Case Templates:read"],
+    "aggregates_file_details_post_v1": ["Cases:read"],
     # Correlation Rules operations
     "combined_rules_get_v2": ["Correlation Rules:read"],
     "entities_rules_post_v1": ["Correlation Rules:write"],
     "entities_rules_patch_v1": ["Correlation Rules:write"],
     "entities_rules_delete_v1": ["Correlation Rules:write"],
-    # Data Protection operations
+    # Data Protection operations - read
     "queries_classification_get_v2": ["Data Protection:read"],
     "entities_classification_get_v2": ["Data Protection:read"],
     "queries_policy_get_v2": ["Data Protection:read"],
     "entities_policy_get_v2": ["Data Protection:read"],
     "queries_content_pattern_get_v2": ["Data Protection:read"],
     "entities_content_pattern_get": ["Data Protection:read"],
+    "queries_cloud_application_get_v2": ["Data Protection:read"],
+    "entities_cloud_application_get": ["Data Protection:read"],
+    "queries_enterprise_account_get_v2": ["Data Protection:read"],
+    "entities_enterprise_account_get": ["Data Protection:read"],
+    "queries_web_location_get_v2": ["Data Protection:read"],
+    "entities_web_location_get_v2": ["Data Protection:read"],
+    "queries_local_application_get": ["Data Protection:read"],
+    "entities_local_application_get": ["Data Protection:read"],
+    "queries_local_application_group_get": ["Data Protection:read"],
+    "entities_local_application_group_get": ["Data Protection:read"],
+    "queries_sensitivity_label_get_v2": ["Data Protection:read"],
+    "entities_sensitivity_label_get_v2": ["Data Protection:read"],
+    "queries_file_type_get_v2": ["Data Protection:read"],
+    "entities_file_type_get": ["Data Protection:read"],
+    # Data Protection operations - write
+    "entities_classification_post_v2": ["Data Protection:write"],
+    "entities_classification_patch_v2": ["Data Protection:write"],
+    "entities_policy_post_v2": ["Data Protection:write"],
+    "entities_policy_patch_v2": ["Data Protection:write"],
+    "entities_content_pattern_create": ["Data Protection:write"],
+    "entities_content_pattern_patch": ["Data Protection:write"],
+    "entities_cloud_application_create": ["Data Protection:write"],
+    "entities_cloud_application_patch": ["Data Protection:write"],
+    "entities_enterprise_account_create": ["Data Protection:write"],
+    "entities_enterprise_account_patch": ["Data Protection:write"],
+    "entities_web_location_create_v2": ["Data Protection:write"],
+    "entities_web_location_patch_v2": ["Data Protection:write"],
+    "entities_local_application_create": ["Data Protection:write"],
+    "entities_local_application_patch": ["Data Protection:write"],
+    "entities_local_application_group_create": ["Data Protection:write"],
+    "entities_local_application_group_patch": ["Data Protection:write"],
+    "entities_sensitivity_label_create_v2": ["Data Protection:write"],
     # Exclusions operations - IOA (v2)
     "ss_ioa_exclusions_search_v2": ["IOA Exclusions:read"],
     "ss_ioa_exclusions_get_v2": ["IOA Exclusions:read"],
@@ -245,6 +297,11 @@ API_SCOPE_REQUIREMENTS = {
     "GetRulesV1": ["Monitoring rules (Falcon Intelligence Recon):read"],
     "QueryNotificationsExposedDataRecordsV1": ["Monitoring rules (Falcon Intelligence Recon):read"],
     "GetNotificationsExposedDataRecordsV1": ["Monitoring rules (Falcon Intelligence Recon):read"],
+    "AggregateNotificationsV1": ["Monitoring rules (Falcon Intelligence Recon):read"],
+    "AggregateNotificationsExposedDataRecordsV1": [
+        "Monitoring rules (Falcon Intelligence Recon):read"
+    ],
+    "PreviewRuleV1": ["Monitoring rules (Falcon Intelligence Recon):read"],
     # Policies operations - Content Update
     "queryCombinedContentUpdatePolicies": ["Content Update Policies:read"],
     "queryContentUpdatePolicies": ["Content Update Policies:read"],
@@ -255,6 +312,20 @@ API_SCOPE_REQUIREMENTS = {
     "deleteContentUpdatePolicies": ["Content Update Policies:write"],
     "performContentUpdatePoliciesAction": ["Content Update Policies:write"],
     "setContentUpdatePoliciesPrecedence": ["Content Update Policies:write"],
+    # Zero Trust Assessment operations
+    "getAssessmentsByScoreV1": ["Zero Trust Assessment:read"],
+    "getAssessmentV1": ["Zero Trust Assessment:read"],
+    "getAuditV1": ["Zero Trust Assessment:read"],
+    # Fusion SOAR Workflows operations
+    "WorkflowDefinitionsCombined": ["Workflows:read"],
+    "WorkflowExecutionsCombined": ["Workflows:read"],
+    "WorkflowExecutionResults": ["Workflows:read"],
+    "WorkflowExecute": ["Workflows:write"],
+    # Guardian operations (via /aidr/queries/*/v1, /aidr/entities/*/v1, and
+    # /aidr/aggregates/*/v1). The single operation key below covers all of them.
+    # The key and the scope keep the API-side "AIDR" spelling on purpose: the MCP
+    # tools are named "guardian", but the platform names this API surface AIDR.
+    "aidr_events_query": ["AIDR:read"],
 }
 
 
